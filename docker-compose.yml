@@ -1,0 +1,273 @@
+services:
+  # ---------------------------------------------------------------------------
+  # Infrastructure
+  # ---------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+    ports:
+      - "${MYSQL_EXTERNAL_PORT:-3306}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+    ports:
+      - "${RABBITMQ_EXTERNAL_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # Database Migrations (runs once then exits)
+  # ---------------------------------------------------------------------------
+  db-migrations:
+    build:
+      context: .
+      target: db-migrations
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_AUTH_DB: ${MYSQL_AUTH_DB:-nexus_forever_auth}
+      MYSQL_CHARACTER_DB: ${MYSQL_CHARACTER_DB:-nexus_forever_character}
+      MYSQL_WORLD_DB: ${MYSQL_WORLD_DB:-nexus_forever_world}
+      MYSQL_GROUP_DB: ${MYSQL_GROUP_DB:-nexus_forever_group}
+      MYSQL_CHAT_DB: ${MYSQL_CHAT_DB:-nexus_forever_chat}
+      ACCOUNT_USERNAME: ${ACCOUNT_USERNAME:-nexusforever}
+      ACCOUNT_PASSWORD: ${ACCOUNT_PASSWORD:-nexusforever}
+      WORLD_DATABASE_PATH: ${WORLD_DATABASE_PATH:-/data/world-database}
+      SERVER_PUBLIC_HOST: ${SERVER_PUBLIC_HOST:-}
+      SERVER_PUBLIC_PORT: ${SERVER_PUBLIC_PORT:-24000}
+    volumes:
+      - world-database:/data/world-database
+
+  # ---------------------------------------------------------------------------
+  # Auth Server - handles account authentication
+  # ---------------------------------------------------------------------------
+  auth-server:
+    build:
+      context: .
+      target: auth-server
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+    environment:
+      AUTH_PORT: 23115
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_AUTH_DB: ${MYSQL_AUTH_DB:-nexus_forever_auth}
+    ports:
+      - "${AUTH_PORT:-23115}:23115"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/23115"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # STS Server - security token service
+  # ---------------------------------------------------------------------------
+  sts-server:
+    build:
+      context: .
+      target: sts-server
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+    environment:
+      STS_PORT: 6600
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_AUTH_DB: ${MYSQL_AUTH_DB:-nexus_forever_auth}
+    ports:
+      - "${STS_PORT:-6600}:6600"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/6600"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # Character API - REST API for character data
+  # ---------------------------------------------------------------------------
+  character-api:
+    build:
+      context: .
+      target: character-api
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+    environment:
+      CHARACTER_API_PORT: 4000
+      REALM_ID: ${REALM_ID:-1}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_AUTH_DB: ${MYSQL_AUTH_DB:-nexus_forever_auth}
+      MYSQL_CHARACTER_DB: ${MYSQL_CHARACTER_DB:-nexus_forever_character}
+    ports:
+      - "${CHARACTER_API_PORT:-4000}:4000"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/4000"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # World Server - main game server
+  # ---------------------------------------------------------------------------
+  world-server:
+    build:
+      context: .
+      target: world-server
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      WORLD_TCP_PORT: 24000
+      WORLD_HTTP_PORT: 5000
+      REALM_ID: ${REALM_ID:-1}
+      MOTD: ${MOTD:-Welcome to this NexusForever server!}
+      MAX_PLAYERS: ${MAX_PLAYERS:-50}
+      MAX_INSTANCES: ${MAX_INSTANCES:-10}
+      CROSS_FACTION_CHAT: ${CROSS_FACTION_CHAT:-true}
+      SCRIPT_ENABLE: ${SCRIPT_ENABLE:-true}
+      BROKER_TYPE: RabbitMQ
+      RABBITMQ_CONNECTION_STRING: "amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672"
+      WORLD_INPUT_QUEUE: WorldServer_1
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_AUTH_DB: ${MYSQL_AUTH_DB:-nexus_forever_auth}
+      MYSQL_CHARACTER_DB: ${MYSQL_CHARACTER_DB:-nexus_forever_character}
+      MYSQL_WORLD_DB: ${MYSQL_WORLD_DB:-nexus_forever_world}
+      GAME_TABLE_PATH: tbl
+      MAP_PATH: map
+      CACHE_PATH: cache
+    ports:
+      - "${WORLD_TCP_PORT:-24000}:24000"
+      - "${WORLD_HTTP_PORT:-5000}:5000"
+    volumes:
+      # Mount game data extracted from the WildStar client
+      - ${TBL_PATH:-./gamedata/tbl}:/app/tbl:ro
+      - ${MAP_PATH:-./gamedata/map}:/app/map:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/localhost/24000"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Chat Server
+  # ---------------------------------------------------------------------------
+  chat-server:
+    build:
+      context: .
+      target: chat-server
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+      character-api:
+        condition: service_healthy
+    environment:
+      BROKER_TYPE: RabbitMQ
+      RABBITMQ_CONNECTION_STRING: "amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672"
+      CHAT_INPUT_QUEUE: ChatServer
+      CHARACTER_API_HOST: character-api
+      CHARACTER_API_PORT: 4000
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_CHAT_DB: ${MYSQL_CHAT_DB:-nexus_forever_chat}
+      GAME_TABLE_PATH: tbl
+      CACHE_PATH: cache
+    volumes:
+      - ${TBL_PATH:-./gamedata/tbl}:/app/tbl:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "pgrep -f NexusForever.Server.ChatServer"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Group Server
+  # ---------------------------------------------------------------------------
+  group-server:
+    build:
+      context: .
+      target: group-server
+    restart: unless-stopped
+    depends_on:
+      db-migrations:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+      character-api:
+        condition: service_healthy
+    environment:
+      BROKER_TYPE: RabbitMQ
+      RABBITMQ_CONNECTION_STRING: "amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASS:-guest}@rabbitmq:5672"
+      GROUP_INPUT_QUEUE: GroupServer
+      CHARACTER_API_HOST: character-api
+      CHARACTER_API_PORT: 4000
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-nexusforever}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-nexusforever}
+      MYSQL_GROUP_DB: ${MYSQL_GROUP_DB:-nexus_forever_group}
+    healthcheck:
+      test: ["CMD", "bash", "-c", "pgrep -f NexusForever.Server.GroupServer"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  mysql-data:
+  rabbitmq-data:
+  world-database:
